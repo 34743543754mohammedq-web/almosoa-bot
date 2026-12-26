@@ -1,154 +1,418 @@
-import os, subprocess, requests, imageio_ffmpeg
+import os, subprocess, requests, tempfile, asyncio, base64, re, math
+import imageio_ffmpeg
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
-from telegram.ext import Application, MessageHandler, CommandHandler, CallbackQueryHandler, filters, ContextTypes
+from telegram.ext import Application, CommandHandler, MessageHandler, CallbackQueryHandler, filters, ContextTypes
 from fpdf import FPDF
 
 TOKEN = os.environ["TELEGRAM_TOKEN"]
 GROQ = os.environ["GROQ_API_KEY"]
-MAX_SECONDS = 2*60*60 + 30*60
+DEEPGRAM = os.environ["DEEPGRAM_API_KEY"]
+GEMINI = os.environ["GEMINI_API_KEY"]
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash")
+LLAMA_MODEL = os.environ.get("LLAMA_MODEL", "llama-3.3-70b-versatile")
+MAX_SECONDS = 2 * 60 * 60
+FFMPEG = imageio_ffmpeg.get_ffmpeg_exe()
 users = {}
 
-async def start(update, context):
-    await update.message.reply_text("ابعتلي ريكورد المحاضرة 🎧\nآخره 2 ساعة و30 دقيقة")
+def stamp(sec):
+    sec = int(sec)
+    return f"{sec//60:02d}:{sec%60:02d}"
 
-async def handle_audio(update, context):
+def main_menu():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🎧 تفريغ محاضرة", callback_data="lecture")],
+        [InlineKeyboardButton("🤖 شات Gemini", callback_data="chat_gemini"),
+         InlineKeyboardButton("🦙 شات Llama", callback_data="chat_llama")],
+    ])
+
+def end_chat_menu():
+    return InlineKeyboardMarkup([[InlineKeyboardButton("⏹️ إنهاء الشات", callback_data="end_chat")]])
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    users.setdefault(update.message.from_user.id, {})
+    await update.message.reply_text("أهلاً بيك في الموسوعة 📚\nاختار عايز تعمل إيه:", reply_markup=main_menu())
+
+async def handle_audio(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.message
     f = msg.audio or msg.voice or msg.document
-    if (getattr(f, "duration", 0) or 0) > MAX_SECONDS:
-        await msg.reply_text("مدة الريكورد يجب ألا تتعدى 2 ساعة و30 دقيقة")
+    if not f:
         return
-    users[msg.from_user.id] = {"file_id": f.file_id, "waiting_title": False, "mode": "", "lang": "ar"}
-    kb = InlineKeyboardMarkup([
-        [InlineKeyboardButton("❓ الأسئلة المهمة", callback_data="questions"),
-         InlineKeyboardButton("📚 مذكرة الموسوعة", callback_data="notes")],
-        [InlineKeyboardButton("✍️ تفريغ حرفي دقيقة بدقيقة", callback_data="verbatim")],
-    ])
-    await msg.reply_text("🎧 وصل الريكورد. تحب تطلع منه إيه؟", reply_markup=kb)
+    duration = getattr(f, "duration", 0) or 0
+    if duration > MAX_SECONDS:
+        await msg.reply_text("مدة الريكورد يجب ألا تتعدى ساعتين ⏰")
+        return
+    if f.file_size and f.file_size > 20 * 1024 * 1024:
+        await msg.reply_text("الملف أكبر من 20 ميجا، وتيليجرام مش بيسمح للبوت ينزّله.\nابعت الريكورد مضغوط بصيغة mp3 وحجمه أقل من 20 ميجا.")
+        return
+    users[msg.from_user.id] = {"file_id": f.file_id, "duration": duration, "transcript": None}
+    await msg.reply_text("وصل الريكورد ✅\nاكتب اسم المحاضرة:")
 
-def transcribe(path):
-    ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
-    for x in os.listdir("/tmp"):
-        if x.startswith("part_"): os.remove(f"/tmp/{x}")
-    subprocess.run([ffmpeg, "-y", "-i", path, "-vn", "-ac", "1", "-ar", "16000",
-                    "-b:a", "32k", "-f", "segment", "-segment_time", "600",
-                    "/tmp/part_%03d.mp3"], check=True, capture_output=True)
-    parts = sorted([f"/tmp/{x}" for x in os.listdir("/tmp") if x.startswith("part_")])
-    minutes, full = {}, []
-    for i, part in enumerate(parts):
-        with open(part, "rb") as fh:
-            r = requests.post("https://api.groq.com/openai/v1/audio/transcriptions",
-                headers={"Authorization": f"Bearer {GROQ}"}, files={"file": ("a.mp3", fh)},
-                data={"model": "whisper-large-v3", "response_format": "verbose_json", "language": "ar"}, timeout=600)
-        r.raise_for_status()
-        for s in r.json().get("segments", []):
-            m = int((s["start"] + i*600) // 60)
-            minutes.setdefault(m, []).append(s["text"].strip())
-            full.append(s["text"].strip())
-        os.remove(part)
-    return minutes, " ".join(full)
+def ask_gemini_chat(history):
+    contents = []
+    for role, text in history[-20:]:
+        contents.append({"role": "user" if role == "user" else "model",
+                         "parts": [{"text": text}]})
+    r = requests.post(
+        f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent",
+        headers={"x-goog-api-key": GEMINI, "Content-Type": "application/json"},
+        json={"systemInstruction": {"parts": [{"text": "انت مساعد ذكي وصديق مذاكرة. رد بالعربي المصري البسيط، ولو السؤال بالإنجليزي رد بالإنجليزي. اشرح ببساطة ووضوح."}]},
+              "contents": contents},
+        timeout=300)
+    r.raise_for_status()
+    return r.json()["candidates"][0]["content"]["parts"][0]["text"]
 
-def ask_llm(system, text):
-    out = []
-    for i in range(0, len(text), 6000):
-        r = requests.post("https://api.groq.com/openai/v1/chat/completions",
+def ask_llama_chat(history):
+    messages = [{"role": "system", "content": "انت مساعد ذكي وصديق مذاكرة. رد بالعربي المصري البسيط، ولو السؤال بالإنجليزي رد بالإنجليزي. اشرح ببساطة ووضوح."}]
+    for role, text in history[-20:]:
+        messages.append({"role": role, "content": text})
+    r = requests.post("https://api.groq.com/openai/v1/chat/completions",
+        headers={"Authorization": f"Bearer {GROQ}", "Content-Type": "application/json"},
+        json={"model": LLAMA_MODEL, "messages": messages},
+        timeout=300)
+    r.raise_for_status()
+    return r.json()["choices"][0]["message"]["content"]
+
+async def send_long(msg, text, markup=None):
+    chunks = [text[i:i+4000] for i in range(0, len(text), 4000)] or ["..."]
+    for i, chunk in enumerate(chunks):
+        await msg.reply_text(chunk, reply_markup=markup if i == len(chunks) - 1 else None)
+
+async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.message
+    data = users.setdefault(msg.from_user.id, {})
+    mode = data.get("mode")
+    if mode in ("chat_gemini", "chat_llama"):
+        history = data.setdefault("history_" + mode, [])
+        history.append(("user", msg.text))
+        await msg.reply_text("بفكر... ⏳")
+        try:
+            if mode == "chat_gemini":
+                reply = await asyncio.to_thread(ask_gemini_chat, history)
+            else:
+                reply = await asyncio.to_thread(ask_llama_chat, history)
+        except Exception as e:
+            await msg.reply_text(f"حصلت مشكلة 😔\n{e}", reply_markup=end_chat_menu())
+            return
+        history.append(("assistant", reply))
+        await send_long(msg, reply, end_chat_menu())
+        return
+    if "file_id" not in data:
+        await msg.reply_text("اختار الأول عايز تعمل إيه:", reply_markup=main_menu())
+        return
+    if "name" not in data:
+        data["name"] = msg.text.strip()
+        keyboard = [
+            [InlineKeyboardButton("❓ الأسئلة المهمة", callback_data="questions"),
+             InlineKeyboardButton("📚 مذكرة الموسوعة", callback_data="notes")],
+            [InlineKeyboardButton("🎧 مذكرة التفريغ الكاملة", callback_data="transcribe")],
+        ]
+        await msg.reply_text(f"المحاضرة: {data['name']}\nاختار عايز إيه:", reply_markup=InlineKeyboardMarkup(keyboard))
+        return
+    await msg.reply_text("اختار من الزرارير اللي فوق 👆")
+
+def make_chunks(path, minutes=15):
+    outdir = tempfile.mkdtemp()
+    pattern = os.path.join(outdir, "chunk_%03d.mp3")
+    subprocess.run([FFMPEG, "-y", "-i", path, "-vn", "-ac", "1", "-ar", "16000",
+                    "-b:a", "32k", "-f", "segment", "-segment_time", str(minutes * 60),
+                    pattern], check=True, capture_output=True)
+    return [os.path.join(outdir, x) for x in sorted(os.listdir(outdir))]
+
+def group_30(items, offset):
+    buckets = {}
+    for start, text in items:
+        text = text.strip()
+        if not text:
+            continue
+        key = int(start // 30) * 30
+        buckets.setdefault(key, []).append(text)
+    return [f"[{stamp(offset + key)}] {' '.join(buckets[key])}" for key in sorted(buckets)]
+
+def chunk_gemini(chunk, offset):
+    audio = base64.b64encode(open(chunk, "rb").read()).decode()
+    prompt = """فرّغ الصوت ده حرفياً زي ما اتقال بالظبط، من غير حذف ومن غير إضافة ومن غير شرح.
+قسم التفريغ سطر كل 30 ثانية، وكل سطر يبدأ بتوقيته من أول الحتة دي بالشكل ده:
+[00:00] كلام أول 30 ثانية
+[00:30] كلام الـ 30 ثانية اللي بعدها
+[01:00] وهكذا لحد آخر الحتة
+خلي المصطلحات الإنجليزية بالإنجليزي زي ما اتقالت.
+متكتبش أي حاجة تانية غير سطور التفريغ."""
+    r = requests.post(
+        f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent",
+        headers={"x-goog-api-key": GEMINI, "Content-Type": "application/json"},
+        json={"contents": [{"parts": [{"text": prompt},
+              {"inlineData": {"mimeType": "audio/mp3", "data": audio}}]}],
+              "generationConfig": {"temperature": 0.0, "maxOutputTokens": 8192}},
+        timeout=900)
+    r.raise_for_status()
+    text = r.json()["candidates"][0]["content"]["parts"][0]["text"]
+    items = []
+    for line in text.split("\n"):
+        m = re.match(r"\[(\d+):(\d{2})\]\s*(.*)", line.strip())
+        if m:
+            items.append((int(m.group(1)) * 60 + int(m.group(2)), m.group(3)))
+        elif line.strip() and items:
+            items[-1] = (items[-1][0], items[-1][1] + " " + line.strip())
+    if not items:
+        raise ValueError("Gemini did not return timestamps")
+    return group_30(items, offset)
+
+def chunk_groq(chunk, offset):
+    with open(chunk, "rb") as fh:
+        r = requests.post("https://api.groq.com/openai/v1/audio/transcriptions",
             headers={"Authorization": f"Bearer {GROQ}"},
-            json={"model": "llama-3.3-70b-versatile", "temperature": 0.2, "messages": [
-                {"role": "system", "content": system},
-                {"role": "user", "content": text[i:i+6000]}]}, timeout=600)
-        r.raise_for_status()
-        out.append(r.json()["choices"][0]["message"]["content"])
+            files={"file": ("chunk.mp3", fh, "audio/mpeg")},
+            data={"model": "whisper-large-v3-turbo", "response_format": "verbose_json"},
+            timeout=600)
+    r.raise_for_status()
+    items = [(seg["start"], seg["text"]) for seg in r.json().get("segments", [])]
+    if not items:
+        raise ValueError("Groq returned nothing")
+    return group_30(items, offset)
+
+def chunk_deepgram(chunk, offset):
+    with open(chunk, "rb") as fh:
+        r = requests.post("https://api.deepgram.com/v1/listen",
+            params={"model": "nova-3", "language": "ar-EG", "smart_format": "true",
+                    "punctuate": "true", "utterances": "true"},
+            headers={"Authorization": f"Token {DEEPGRAM}", "Content-Type": "audio/mpeg"},
+            data=fh.read(), timeout=900)
+    r.raise_for_status()
+    utterances = r.json()["results"].get("utterances", [])
+    items = [(u["start"], u["transcript"]) for u in utterances]
+    if not items:
+        alt = r.json()["results"]["channels"][0]["alternatives"][0]
+        items = [(0, alt["transcript"])]
+    return group_30(items, offset)
+
+def transcribe_smart(path):
+    lines = []
+    for i, chunk in enumerate(make_chunks(path, 15)):
+        offset = i * 900
+        last_error = None
+        for engine in (chunk_gemini, chunk_groq, chunk_deepgram):
+            try:
+                lines.extend(engine(chunk, offset))
+                last_error = None
+                break
+            except Exception as e:
+                last_error = e
+        if last_error:
+            raise last_error
+    return "\n".join(lines)
+
+def ask_gemini(prompt):
+    r = requests.post(
+        f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent",
+        headers={"x-goog-api-key": GEMINI, "Content-Type": "application/json"},
+        json={"contents": [{"parts": [{"text": prompt}]}],
+              "generationConfig": {"temperature": 0.2, "maxOutputTokens": 8192}},
+        timeout=900)
+    r.raise_for_status()
+    return r.json()["candidates"][0]["content"]["parts"][0]["text"]
+
+def split_text(text, size=25000):
+    parts, current = [], ""
+    for line in text.split("\n"):
+        if len(current) + len(line) > size and current:
+            parts.append(current)
+            current = ""
+        current += line + "\n"
+    if current:
+        parts.append(current)
+    return parts
+
+def make_notes(transcript, name):
+    out = []
+    parts = split_text(transcript)
+    for i, part in enumerate(parts, 1):
+        prompt = f"""انت بتعمل مذكرة اسمها مذكرة الموسوعة لمحاضرة: {name}
+ده الجزء {i} من {len(parts)} من تفريغ كلام الدكتور.
+اشرح كلام الدكتور بأسلوب منظم وواضح بعناوين ونقط.
+ممنوع تحذف أي معلومة أو مصطلح أو نقطة قالها الدكتور.
+ممنوع تزود أي معلومة من عندك مش موجودة في التفريغ.
+خلي المصطلحات الإنجليزية زي ما هي بالإنجليزي.
+اكتب بالعربي المصري البسيط.
+التفريغ:
+{part}"""
+        out.append(ask_gemini(prompt))
     return "\n\n".join(out)
 
-def make_notes(text):
-    return ask_llm("حوّل كلام الدكتور لمذكرة منسقة بعناوين ونقط. ممنوع تنسى أي معلومة وممنوع تزود أي معلومة من عندك. التركة في الأسلوب والتنسيق فقط. خلي المصطلحات الإنجليزية زي ما هي.", text)
+def make_questions(transcript, name, lang):
+    language = "English" if lang == "en" else "العربية"
+    out = []
+    parts = split_text(transcript)
+    for i, part in enumerate(parts, 1):
+        prompt = f"""اعمل أسئلة مهمة من الجزء {i} من {len(parts)} من محاضرة: {name}
+لغة الأسئلة والإجابات: {language}
+لازم الأسئلة تشمل 3 أنواع:
+1) Multiple choice questions, كل سؤال 4 اختيارات، وحط الإجابة الصح تحت السؤال على طول.
+2) List questions, أسئلة من نوع اذكر / عدّد، وحط الإجابة تحتها.
+3) Definitions, عرّف المصطلحات المهمة، وحط التعريف تحتها.
+غطي كل النقط المهمة، ومتزودش معلومة مش موجودة في التفريغ.
+التفريغ:
+{part}"""
+        out.append(ask_gemini(prompt))
+    return "\n\n".join(out)
 
-def make_questions(text, lang):
-    language = "English only" if lang == "en" else "بالعربي، والمصطلحات الإنجليزية زي ما هي"
-    return ask_llm(f"""اعمل مذكرة أسئلة من كلام الدكتور فقط، من غير ما تزود معلومة من عندك. اللغة: {language}.
-قسّمها 3 أجزاء بالترتيب ده:
-# اختيار من متعدد MCQ
-أسئلة كتير بأفكار مختلفة تغطي كل سطر مهم، كل سؤال 4 اختيارات، وتحت كل سؤال على طول الإجابة والشرح.
-# List
-أسئلة الليست وإجابتها في نقط تحتها.
-# Definitions
-التعريفات المهمة وتعريف كل واحد زي ما الدكتور قاله.""", text)
+def download_font():
+    folder = tempfile.mkdtemp()
+    regular = os.path.join(folder, " Amiri-Regular.ttf")
+    bold = os.path.join(folder, " Amiri-Bold.ttf")
+    base = "https://github.com/google/fonts/raw/main/ofl/amiri/"
+    for name, path in [(" Amiri-Regular.ttf", regular), (" Amiri-Bold.ttf", bold)]:
+        r = requests.get(base + name, timeout=120)
+        r.raise_for_status()
+        open(path, "wb").write(r.content)
+    return regular, bold
 
-def font(name, url):
-    p = f"/tmp/{name}"
-    if not os.path.exists(p):
-        open(p, "wb").write(requests.get(url, timeout=60).content)
-    return p
+class PDF(FPDF):
+    def header(self):
+        self.set_font(" Amiri", "B", 13)
+        self.cell(0, 10, "الموسوعة محمد ابراهيم", align="C", new_x="LMARGIN", new_y="NEXT")
+        self.ln(2)
 
-def make_pdf(title, body):
-    reg = font("【entity-Amiri¦canonical_name=Amiri】.ttf", "https://github.com/google/fonts/raw/main/ofl/amiri/Amiri-Regular.ttf")
-    bold = font("AmiriB.ttf", "https://github.com/google/fonts/raw/main/ofl/amiri/Amiri-Bold.ttf")
-    pdf = FPDF(); pdf.set_auto_page_break(True, 20)
-    pdf.add_font("【entity-amiri¦canonical_name=Amiri】", "", reg); pdf.add_font("【entity-amiri¦canonical_name=Amiri】", "B", bold)
-    pdf.set_text_shaping(True); pdf.add_page(); pdf.ln(70)
-    pdf.set_font("【entity-amiri¦canonical_name=Amiri】", "B", 28); pdf.multi_cell(0, 16, title, align="C"); pdf.ln(15)
-    pdf.set_font("【entity-amiri¦canonical_name=Amiri】", "", 16); pdf.multi_cell(0, 10, "تم التفريغ بواسطة", align="C")
-    pdf.set_font("【entity-amiri¦canonical_name=Amiri】", "B", 20); pdf.multi_cell(0, 12, "الموسوعة محمد إبراهيم", align="C")
+def new_pdf(title, lecture_name):
+    regular, bold = download_font()
+    pdf = PDF()
+    pdf.set_auto_page_break(True, 18)
+    pdf.add_font(" Amiri", "", regular)
+    pdf.add_font(" Amiri", "B", bold)
+    pdf.set_text_shaping(True)
     pdf.add_page()
-    for line in body.split("\n"):
-        line = line.strip()
-        if not line:
-            pdf.ln(4); continue
-        if pdf.get_y() > 260: pdf.add_page()
+    pdf.ln(55)
+    pdf.set_font(" Amiri", "B", 26)
+    pdf.multi_cell(0, 14, title, align="C")
+    pdf.ln(10)
+    pdf.set_font(" Amiri", "B", 22)
+    pdf.multi_cell(0, 13, lecture_name, align="C")
+    pdf.ln(18)
+    pdf.set_font(" Amiri", "", 17)
+    pdf.multi_cell(0, 11, "تم التفريغ بواسطة", align="C")
+    pdf.set_font(" Amiri", "B", 20)
+    pdf.multi_cell(0, 12, "الموسوعة محمد ابراهيم", align="C")
+    pdf.add_page()
+    return pdf
+
+def save_pdf(pdf, title, lecture_name):
+    path = os.path.join(tempfile.mkdtemp(), f"{title} - {lecture_name}.pdf")
+    pdf.output(path)
+    return path
+
+def make_pdf(title, lecture_name, body, align="R"):
+    pdf = new_pdf(title, lecture_name)
+    pdf.set_font(" Amiri", "", 14)
+    for paragraph in body.split("\n"):
+        paragraph = paragraph.strip()
+        if paragraph:
+            pdf.multi_cell(0, 9, paragraph, align=align)
+        else:
+            pdf.ln(4)
+    return save_pdf(pdf, title, lecture_name)
+
+def make_transcript_pdf(lecture_name, transcript, duration):
+    pdf = new_pdf("مذكرة التفريغ", lecture_name)
+    words = len(re.sub(r"\[\d+:\d{2}\]", "", transcript).split())
+    pdf.set_font(" Amiri", "", 12)
+    pdf.set_text_color(120, 120, 120)
+    pdf.multi_cell(0, 8, f"تفريغ حرفي • المدة {stamp(duration)} • {words} كلمة", align="C")
+    pdf.ln(6)
+    pdf.set_text_color(0, 0, 0)
+    for line in transcript.split("\n"):
+        m = re.match(r"\[(\d+:\d{2})\]\s*(.*)", line.strip())
+        if not m:
+            continue
+        time_text, body = m.group(1), m.group(2)
+        pdf.set_font(" Amiri", "", 14)
+        width = pdf.get_string_width(body)
+        lines_count = max(1, math.ceil(width / 145))
+        block_height = lines_count * 9 + 6
+        if pdf.get_y() + block_height > pdf.h - 20:
+            pdf.add_page()
         y = pdf.get_y()
-        pdf.set_font("【entity-amiri¦canonical_name=Amiri】", "B", 11); pdf.set_y(10)
-        pdf.multi_cell(0, 7, "الموسوعة محمد إبراهيم", align="C")
-        pdf.set_y(max(y, 22))
-        pdf.set_font("【entity-amiri¦canonical_name=Amiri】", "B" if line.startswith("#") else "", 15 if line.startswith("#") else 13)
-        pdf.multi_cell(0, 9, line.lstrip("# ").strip(), align="R")
-    pdf.output("/tmp/notes.pdf")
-    return "/tmp/notes.pdf"
+        pdf.set_fill_color(232, 245, 240)
+        pdf.set_font(" Amiri", "B", 11)
+        pdf.set_xy(172, y)
+        pdf.cell(20, 7, time_text, align="C", fill=True)
+        pdf.set_font(" Amiri", "", 14)
+        pdf.set_xy(12, y)
+        pdf.multi_cell(155, 9, body, align="R")
+        pdf.set_y(max(pdf.get_y(), y + 9) + 6)
+    return save_pdf(pdf, "مذكرة التفريغ", lecture_name)
 
-async def process(msg, uid):
-    u = users[uid]
-    await msg.reply_text("بفرّغ دلوقتي، استنى شوية ⏳")
-    tg = await msg.get_bot().get_file(u["file_id"])
-    await tg.download_to_drive("/tmp/audio.ogg")
-    minutes, full = transcribe("/tmp/audio.ogg")
-    if u["mode"] == "verbatim":
-        buf = ""
-        for m in sorted(minutes):
-            buf += f"⏱ الدقيقة {m+1} ({m}:00 - {m+1}:00)\n{' '.join(minutes[m])}\n\n"
-            if len(buf) > 3500:
-                await msg.reply_text(buf); buf = ""
-        if buf: await msg.reply_text(buf)
-    else:
-        await msg.reply_text("خلصت التفريغ، بعمل المذكرة دلوقتي 📚")
-        body = make_notes(full) if u["mode"] == "notes" else make_questions(full, u["lang"])
-        pdf = make_pdf(u["title"], body)
-        await msg.reply_document(open(pdf, "rb"), filename=f"{u['title']}.pdf")
+async def get_transcript(context, data):
+    if data.get("transcript"):
+        return data["transcript"]
+    tg_file = await context.bot.get_file(data["file_id"])
+    folder = tempfile.mkdtemp()
+    path = os.path.join(folder, "lecture.audio")
+    await tg_file.download_to_drive(path)
+    text = await asyncio.to_thread(transcribe_smart, path)
+    data["transcript"] = text
+    return text
 
-async def button(update, context):
-    q = update.callback_query; await q.answer(); uid = q.from_user.id
-    if q.data == "questions":
-        users[uid]["mode"] = "questions"
-        kb = InlineKeyboardMarkup([[InlineKeyboardButton("English", callback_data="lang_en"),
-                                    InlineKeyboardButton("بالعربي", callback_data="lang_ar")]])
-        await q.message.reply_text("عايز الأسئلة بالإنجليزي ولا بالعربي؟", reply_markup=kb)
-    elif q.data in ("lang_en", "lang_ar"):
-        users[uid]["lang"] = q.data[-2:]; users[uid]["waiting_title"] = True
-        await q.message.reply_text("اسم المحاضرة إيه؟ اكتبه زي ما تحب يظهر على الغلاف")
-    elif q.data == "notes":
-        users[uid]["mode"] = "notes"; users[uid]["waiting_title"] = True
-        await q.message.reply_text("اسم المحاضرة إيه؟ اكتبه زي ما تحب يظهر على الغلاف")
-    else:
-        users[uid]["mode"] = "verbatim"
-        await process(q.message, uid)
+async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    data = users.setdefault(query.from_user.id, {})
+    choice = query.data
+    if choice == "lecture":
+        data.pop("mode", None)
+        await query.message.reply_text("ابعت ريكورد المحاضرة، وآخره ساعتين 🎧")
+        return
+    if choice in ("chat_gemini", "chat_llama"):
+        data["mode"] = choice
+        data["history_" + choice] = []
+        name = "Gemini 🤖" if choice == "chat_gemini" else "Llama بتاع ميتا 🦙"
+        await query.message.reply_text(f"بدأ شات {name}\nاكتب أي سؤال، وهيفتكر كلامكم وانت بتكمل معاه.",
+                                       reply_markup=end_chat_menu())
+        return
+    if choice == "end_chat":
+        data.pop("mode", None)
+        await query.message.reply_text("خلص الشات ✅\nاختار عايز تعمل إيه:", reply_markup=main_menu())
+        return
+    if "file_id" not in data:
+        await query.message.reply_text("ابعت الريكورد من الأول 🎧", reply_markup=main_menu())
+        return
+    if choice == "questions":
+        keyboard = [[InlineKeyboardButton("English", callback_data="q_en"),
+                     InlineKeyboardButton("عربي", callback_data="q_ar")]]
+        await query.message.reply_text("عايز الأسئلة بالإنجليزي ولا بالعربي؟",
+                                       reply_markup=InlineKeyboardMarkup(keyboard))
+        return
+    try:
+        if choice == "transcribe":
+            await query.message.reply_text("بفرّغ وبجمع الريكورد كله في مذكرة PDF واحدة ⏳")
+            text = await get_transcript(context, data)
+            path = await asyncio.to_thread(make_transcript_pdf, data["name"], text, data.get("duration", 0))
+            with open(path, "rb") as fh:
+                await query.message.reply_document(fh, caption="مذكرة التفريغ الكاملة جاهزة 📄")
+        elif choice == "notes":
+            await query.message.reply_text("بفرّغ وبعدين Gemini يعمل مذكرة الموسوعة، استنى شوية ⏳")
+            text = await get_transcript(context, data)
+            notes = await asyncio.to_thread(make_notes, text, data["name"])
+            path = await asyncio.to_thread(make_pdf, "مذكرة الموسوعة", data["name"], notes, "R")
+            with open(path, "rb") as fh:
+                await query.message.reply_document(fh, caption="مذكرة الموسوعة جاهزة 📚")
+        elif choice in ("q_en", "q_ar"):
+            lang = "en" if choice == "q_en" else "ar"
+            await query.message.reply_text("بفرّغ وبعدين Gemini يعمل مذكرة الأسئلة، استنى شوية ⏳")
+            text = await get_transcript(context, data)
+            questions = await asyncio.to_thread(make_questions, text, data["name"], lang)
+            align = "L" if lang == "en" else "R"
+            path = await asyncio.to_thread(make_pdf, "مذكرة الأسئلة", data["name"], questions, align)
+            with open(path, "rb") as fh:
+                await query.message.reply_document(fh, caption="مذكرة الأسئلة جاهزة ❓")
+    except Exception as e:
+        await query.message.reply_text(f"حصلت مشكلة 😔\n{e}")
 
-async def text_msg(update, context):
-    uid = update.message.from_user.id
-    if users.get(uid, {}).get("waiting_title"):
-        users[uid]["waiting_title"] = False
-        users[uid]["title"] = update.message.text.strip()
-        await process(update.message, uid)
+def main():
+    app = Application.builder().token(TOKEN).build()
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(MessageHandler(filters.AUDIO | filters.VOICE | filters.Document.AUDIO, handle_audio))
+    app.add_handler(CallbackQueryHandler(button))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
+    app.run_polling()
 
-app = Application.builder().token(TOKEN).build()
-app.add_handler(CommandHandler("start", start))
-app.add_handler(MessageHandler(filters.AUDIO | filters.VOICE | filters.Document.AUDIO, handle_audio))
-app.add_handler(CallbackQueryHandler(button))
-app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_msg))
-app.run_polling()
+if __name__ == "__main__":
+    main()
